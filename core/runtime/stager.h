@@ -37,16 +37,17 @@ public:
     virtual int end_pass(RadStream s) = 0;
 };
 
-/* Up to three stagers on one pass, each called only on the passes it armed for, so a stager whose
+/* Up to four stagers on one pass, each called only on the passes it armed for, so a stager whose
  * buffers are lent out on small passes never stages because another one armed. The call order
  * is fixed, so copies and stream waits land in the same order on every pass. */
 class StagerChain final : public OpStager {
 public:
-    static constexpr int kMax = 3;
-    void set(OpStager* a, OpStager* b, OpStager* c = nullptr) {
+    static constexpr int kMax = 4;
+    void set(OpStager* a, OpStager* b, OpStager* c = nullptr, OpStager* d = nullptr) {
         s_[0] = a;
         s_[1] = b;
         s_[2] = c;
+        s_[3] = d;
     }
 
     bool begin_pass(const RadBatch* b) override {
@@ -85,8 +86,8 @@ public:
     }
 
 private:
-    OpStager* s_[kMax] = { nullptr, nullptr, nullptr };
-    bool      on_[kMax] = { false, false, false };
+    OpStager* s_[kMax] = { nullptr, nullptr, nullptr, nullptr };
+    bool      on_[kMax] = { false, false, false, false };
 };
 
 }  /* namespace rad */

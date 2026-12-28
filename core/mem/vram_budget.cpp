@@ -397,6 +397,50 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
         }
     }
 
+    /* Encoder-tower staging ring (--vision-tower-placement ram): shares the prefill ring when
+     * that is already large enough; otherwise funds only the shortfall from spare VRAM (unusable
+     * first, then cache above kv_one, then experts above expert_floor). Falls back to a
+     * single-unit ring, or zero (in-place zero-copy), rather than ever failing a tight card. */
+    int64_t tower_want = 0, tower_min = 0;
+    for (const VramFacts& f : per_rank) {
+        tower_want = std::max(tower_want, f.tower_stage);
+        tower_min  = std::max(tower_min, f.tower_stage_min);
+    }
+    const bool prefill_stage_active = b.stage > 0;
+    const char* tower_stage_from = nullptr;
+    if (!b.stage_per_rank && tower_want > b.stage) {
+        auto try_fund = [&](int64_t target) -> bool {
+            if (target <= b.stage) return true;
+            const int64_t need = target - b.stage;
+            const int64_t from_unusable = std::min(b.unusable, need);
+            const int64_t rem = need - from_unusable;
+            if (rem == 0) {
+                b.unusable -= from_unusable;
+                b.stage = target;
+                tower_stage_from = "spare VRAM";
+                return true;
+            }
+            if (b.kv - rem >= kv_one) {
+                b.unusable -= from_unusable;
+                b.kv -= rem;
+                b.stage = target;
+                tower_stage_from = "cache";
+                return true;
+            }
+            if (b.experts - rem >= b.expert_floor && cfg.placement != "all_vram") {
+                b.unusable -= from_unusable;
+                b.experts -= rem;
+                b.weights = b.statics + b.experts;
+                b.stage = target;
+                tower_stage_from = "experts";
+                return true;
+            }
+            return false;
+        };
+        if (!try_fund(tower_want) && tower_min > b.stage && tower_min < tower_want)
+            (void)try_fund(tower_min);
+    }
+
     /* How much of max_seqs x max_ctx the pool backs: a provisioning choice, reported, not warned
      * about. A paged cache holds only the blocks a sequence occupies (KVManager::ensure grows it,
      * and RAD_E_FULL makes the scheduler preempt), so all sequences at max_ctx at once is the
@@ -514,11 +558,17 @@ static int resolve(Config& cfg, const std::vector<VramFacts>& per_rank, VramBudg
                   "ceiling\n", humanb(b.unusable).c_str()).c_str()
             : "",
         b.stage > 0
-            ? fmt("    prefill staging  %10s   out of the %s: two buffers of one layer's "
-                  "non-resident experts,\n"
-                  "                                  at the arena's top and lent back to the "
-                  "slab while steps are small\n", humanb(b.stage).c_str(),
-                  stage_from_experts ? "experts" : "cache").c_str()
+            ? (prefill_stage_active
+                   ? fmt("    prefill staging  %10s   out of the %s: two buffers of one layer's "
+                         "non-resident experts,\n"
+                         "                                  at the arena's top and lent back to the "
+                         "slab while steps are small\n", humanb(b.stage).c_str(),
+                         stage_from_experts ? "experts" : "cache")
+                   : fmt("    tower staging    %10s   out of the %s: staging ring for "
+                         "--vision-tower-placement ram,\n"
+                         "                                  at the arena's top\n",
+                         humanb(b.stage).c_str(),
+                         tower_stage_from ? tower_stage_from : "cache")).c_str()
             : b.stage_per_rank
             ? "    prefill staging    per rank   the ranks differ: each sizes its own ring out of "
               "its own experts\n"

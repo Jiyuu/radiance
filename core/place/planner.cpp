@@ -264,6 +264,7 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
 
     for (U& mu : units) mu.mapped = mapped_unit(mu.mapped, container && mu.direct, host_backend);
     std::map<int32_t, int64_t> layer_experts;
+    std::map<int32_t, int64_t> layer_towers;
     std::set<int64_t> expert_strides;
     bool ngram_host = true;
     for (const U& mu : units) if (mu.ngram && !mu.host) ngram_host = false;
@@ -280,6 +281,10 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
         if (mu.access == RAD_ACCESS_PER_REQUEST && !mu.mapped && mu.expert < 0) {
             out->tower += b;
             if (mu.emb) out->tower_lookup += b;
+            if (!(mu.emb && embedding == TablePlacement::Ram)) {
+                out->tower_unit_max = std::max(out->tower_unit_max, b);
+                if (mu.layer >= 0) layer_towers[mu.layer] += b;
+            }
         }
         /* pin_mapped: an n-gram table a device kernel reads stays off the card unless it was
          * placed in VRAM. */
@@ -311,6 +316,8 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
                              RAD_ALIGN_UNIT;
     for (const auto& le : layer_experts)
         out->expert_layer_max = std::max(out->expert_layer_max, le.second);
+    for (const auto& lt : layer_towers)
+        out->tower_layer_max = std::max(out->tower_layer_max, lt.second);
     out->ngram_host = out->ngram > 0 && ngram_host;
     out->n_units = (int64_t)units.size();
 }

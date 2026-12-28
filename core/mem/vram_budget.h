@@ -98,6 +98,12 @@ struct VramFacts {
      * not govern. */
     bool    unified      = false;
     int64_t host_pinned  = 0;
+    /* Desired double-buffered staging ring for --vision-tower-placement ram (and single-unit
+     * fallback), or 0 when encoder towers stay on the card. Shares the prefill staging ring when
+     * that is already at least this large; otherwise takes only the shortfall from spare VRAM
+     * without failing a tight card. */
+    int64_t tower_stage     = 0;
+    int64_t tower_stage_min = 0;
 };
 
 /* The resolved split in bytes, with every term it came from. Always filled, including for a

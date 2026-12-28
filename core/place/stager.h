@@ -405,4 +405,74 @@ private:
     int release_slot(int b, RadStream s, bool* resync);
 };
 
+/* ---- the tower stager: --vision-tower-placement ram weights staged via bulk async DMA ----------
+ *
+ * Encoder-tower units placed in pinned host memory by --vision-tower-placement ram
+ * (RAD_ACCESS_PER_REQUEST, non-expert) keep their zero-copy home address in the pinned host pool.
+ * On large images, each ViT GEMM launches dozens of M-tiles that would otherwise independently
+ * re-read every weight over PCIe/USB4 in small transactions.
+ *
+ * On encoder passes (RadBatch::enc != 0), TowerStager streams each tower block and single-op
+ * stem/merger unit into the VRAM ring at the arena's top via Mover::stage_units()
+ * (rad_memcpy_list_event -> hardware SDMA queue on RDNA4, overlapping block i+1's bulk copy with
+ * block i's compute), and restores home addresses as layers finish and at end_pass(). Units that
+ * do not fit the ring (or have overlapping op spans) stay at their home zero-copy address. */
+class TowerStager final : public OpStager {
+public:
+    ~TowerStager() override;
+
+    int init(const Program& prog, const Plan& plan, Mover* mover, char* region, int64_t bytes);
+
+    bool    enabled() const { return !layers_.empty(); }
+    int64_t ring_bytes() const { return ring_; }
+    size_t  n_layers() const { return layers_.size(); }
+
+    bool begin_pass(const RadBatch* b) override;
+    int  before_op(rad_op h, RadStream s, bool* resync) override;
+    int  after_op(rad_op h, RadStream s) override;
+    int  end_pass(RadStream s) override;
+
+private:
+    using Layer = StagedLayer;
+    std::vector<Layer>   layers_;      /* tower blocks and single-op units, in first-op order */
+    std::vector<int32_t> span_of_;     /* by op: layer whose [first_op, last_op] covers it, or -1 */
+    std::vector<int32_t> last_of_;     /* by op: layer whose last_op it is, or -1 */
+
+    struct Place {
+        int32_t  li = -1;
+        int64_t  beg = 0, end = 0;
+        RadEvent done = nullptr;       /* behind its DMA copies */
+        RadEvent free = nullptr;       /* behind its last reader on the compute stream */
+        bool     free_rec = false;
+        bool     read = false;
+        bool     retired = false;
+        std::vector<int32_t> staged;
+    };
+    static constexpr int     kPlaces = 8;
+    static constexpr int32_t kLookahead = 2;
+    Place    place_[kPlaces];
+    std::deque<int32_t>   ring_order_;
+    std::vector<int32_t>  spare_;
+    std::vector<RadEvent> after_;
+
+    Mover*   mover_ = nullptr;
+    char*    region_ = nullptr;
+    RadEvent wb_ = nullptr;            /* system-scope release before the pass's first DMA */
+    int64_t  ring_ = 0;
+    int64_t  head_ = 0;
+
+    bool     armed_ = false;
+    bool     first_op_ = false;
+    int32_t  cur_ = -1;
+    int32_t  next_ = 0;
+
+    enum { kStaged, kNone, kLater };
+    int32_t find_live(int32_t li) const;
+    void    retire(Place& p);
+    int     recycle_front();
+    int     take(int64_t want, bool partial, int32_t* out);
+    int     stage_layer(int32_t li, bool now, int* got);
+    int     stage_ahead(int32_t cur, bool first_now, bool* resync);
+};
+
 }  /* namespace rad */

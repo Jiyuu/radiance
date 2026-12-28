@@ -6732,4 +6732,397 @@ TEST(pure_prefill_preserves_decode_heat_and_skips_file_pool_eviction) {
     std::remove(path.c_str());
 }
 
+TEST(tower_stager_stages_blocks_and_merger_into_ring_and_restores_home) {
+    Fixture f;
+    build_dense_lookup(f, /*layers=*/2, /*per_layer=*/2 * MiB);
+
+    const rad_weight w_patch = f.weight("v.patch.weight", 512 * KiB, RAD_ACCESS_PER_REQUEST, -1, -1);
+    const rad_weight b_patch = f.weight("v.patch.bias",   4 * KiB,   RAD_ACCESS_PER_REQUEST, -1, -1);
+    const rad_op op_patch = (rad_op)f.prog.ops.size();
+    f.op("vit_gemm", {w_patch, b_patch}, false);
+
+    constexpr int kBlocks = 4;
+    struct Blk { rad_weight w1, w2; rad_op op_first, op_mid, op_last; };
+    std::vector<Blk> blks;
+    for (int i = 0; i < kBlocks; ++i) {
+        const rad_weight w1 = f.weight("v.blk." + std::to_string(i) + ".qkv.weight",
+                                       1 * MiB, RAD_ACCESS_PER_REQUEST, 10 + i, -1);
+        const rad_weight w2 = f.weight("v.blk." + std::to_string(i) + ".fc1.weight",
+                                       1 * MiB, RAD_ACCESS_PER_REQUEST, 10 + i, -1);
+        const rad_op o1 = (rad_op)f.prog.ops.size();
+        f.op("vit_gemm", {w1}, false);
+        const rad_op o_mid = (rad_op)f.prog.ops.size();
+        f.op("attn_dense", {}, false);
+        const rad_op o2 = (rad_op)f.prog.ops.size();
+        f.op("vit_gemm", {w2}, false);
+        blks.push_back(Blk{w1, w2, o1, o_mid, o2});
+    }
+
+    /* Merger weight larger than half the 4 MiB ring (tests wrap-around reset to offset 0). */
+    const rad_weight w_m1 = f.weight("v.merger.fc1.weight", 3 * MiB, RAD_ACCESS_PER_REQUEST, -1, -1);
+    const rad_op op_m1 = (rad_op)f.prog.ops.size();
+    f.op("vit_gemm", {w_m1}, false);
+
+    const rad_weight w_m2 = f.weight("v.merger.fc2.weight", 1 * MiB, RAD_ACCESS_PER_REQUEST, -1, -1);
+    const rad_op op_m2 = (rad_op)f.prog.ops.size();
+    f.op("vit_gemm", {w_m2}, false);
+
+    /* Deepstack tap larger than half the 4 MiB ring, declared after the merger and issued
+     * out-of-order after block 1 while block 2 is already prefetched into the ring. */
+    const rad_weight w_ds = f.weight("v.ds.0.fc1.weight", 3 * MiB, RAD_ACCESS_PER_REQUEST, -1, -1);
+    const rad_op op_ds = (rad_op)f.prog.ops.size();
+    f.op("vit_gemm", {w_ds}, false);
+
+    WeightFootprint wf;
+    weight_footprint(f.prog, &wf, TablePlacement::Vram, TablePlacement::Disk, true, true);
+    CHECK_EQ(wf.tower_layer_max, 2 * MiB);
+    CHECK_EQ(wf.tower_unit_max, 3 * MiB);
+    CHECK_EQ(tower_stage_ring_bytes(wf, TablePlacement::Vram), 4 * MiB);
+
+    Config cfg = make_config("all_vram", 16, 0);
+    cfg.tower_resolved = TablePlacement::Ram;
+    cfg.tower_host_mib = 20;
+    Plan plan;
+    CHECK_OK(run_plan(f.prog, cfg, &plan));
+
+    Mover m;
+    CHECK_OK(m.init(f.prog, plan, MoverConfig{}));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
+
+    /* Seed each pinned tower weight with a unique byte pattern and record its home address. */
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    std::vector<uint8_t> tag(f.prog.weights.size(), 0);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w) {
+        const WeightSlot* sl = m.residency()->lookup(w);
+        home[w] = sl ? sl->ptr : nullptr;
+        if (plan.weight[w].tier == Tier::HostPinned && home[w]) {
+            tag[w] = (uint8_t)(0x20 + (w % 199));
+            std::memset(home[w], tag[w], (size_t)f.prog.weights[w].logical_bytes);
+        }
+    }
+
+    const int64_t ring_bytes = 4 * MiB;
+    char* ring = (char*)rad_dev_alloc(ring_bytes, RAD_MEM_DEVICE);
+    REQUIRE(ring != nullptr);
+
+    TowerStager ts;
+    CHECK_OK(ts.init(f.prog, plan, &m, ring, ring_bytes));
+    REQUIRE(ts.enabled());
+    CHECK_EQ(ts.n_layers(), (size_t)(1 + kBlocks + 3));
+
+    /* Must not arm for a non-encoder pass. */
+    {
+        RadBatch txt{};
+        txt.n_tok = 256;
+        txt.enc = 0;
+        CHECK(!ts.begin_pass(&txt));
+    }
+
+    auto in_ring = [&](void* ptr, int64_t bytes) {
+        return ptr && (char*)ptr >= ring && (char*)ptr + bytes <= ring + ring_bytes;
+    };
+    auto check_staged = [&](rad_weight w) {
+        const WeightSlot* sl = m.residency()->lookup(w);
+        REQUIRE(sl != nullptr);
+        const int64_t bytes = f.prog.weights[w].logical_bytes;
+        CHECK(sl->ptr != home[w]);
+        CHECK(in_ring(sl->ptr, bytes));
+        CHECK_OK(rad_stream_sync(compute));
+        const uint8_t* p = (const uint8_t*)sl->ptr;
+        CHECK_EQ(p[0], tag[w]);
+        CHECK_EQ(p[bytes - 1], tag[w]);
+    };
+
+    const uint64_t staged_before = m.stats().staged_bytes;
+    for (int pass = 0; pass < 2; ++pass) {
+        RadBatch enc{};
+        enc.phase = RAD_PHASE_PREFILL;
+        enc.enc = RAD_MM_IMAGE;
+        enc.enc_n_patch = 1024;
+        REQUIRE(ts.begin_pass(&enc));
+
+        bool resync = false;
+        CHECK_OK(ts.before_op(op_patch, compute, &resync));
+        check_staged(w_patch);
+        check_staged(b_patch);
+        CHECK_OK(ts.after_op(op_patch, compute));
+
+        for (int i = 0; i < kBlocks; ++i) {
+            CHECK_OK(ts.before_op(blks[(size_t)i].op_first, compute, &resync));
+            check_staged(blks[(size_t)i].w1);
+            check_staged(blks[(size_t)i].w2);
+            if (i > 0) CHECK(m.residency()->lookup(blks[(size_t)(i - 1)].w1)->ptr ==
+                             home[blks[(size_t)(i - 1)].w1]);
+            CHECK_OK(ts.after_op(blks[(size_t)i].op_first, compute));
+
+            CHECK_OK(ts.before_op(blks[(size_t)i].op_mid, compute, &resync));
+            check_staged(blks[(size_t)i].w1);
+            CHECK_OK(ts.after_op(blks[(size_t)i].op_mid, compute));
+
+            CHECK_OK(ts.before_op(blks[(size_t)i].op_last, compute, &resync));
+            check_staged(blks[(size_t)i].w2);
+            CHECK_OK(ts.after_op(blks[(size_t)i].op_last, compute));
+
+            if (i == 1) {
+                /* Out-of-order deepstack tap between block 1 and block 2. */
+                CHECK_OK(ts.before_op(op_ds, compute, &resync));
+                check_staged(w_ds);
+                CHECK_OK(ts.after_op(op_ds, compute));
+            }
+        }
+
+        CHECK_OK(ts.before_op(op_m1, compute, &resync));
+        check_staged(w_m1);
+        CHECK_OK(ts.after_op(op_m1, compute));
+
+        CHECK_OK(ts.before_op(op_m2, compute, &resync));
+        check_staged(w_m2);
+        CHECK_OK(ts.after_op(op_m2, compute));
+
+        CHECK_OK(ts.end_pass(compute));
+        CHECK_OK(rad_stream_sync(compute));
+
+        /* Every tower weight is back at its zero-copy home address after end_pass. */
+        for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+            if (plan.weight[w].tier == Tier::HostPinned)
+                CHECK(m.residency()->lookup(w)->ptr == home[w]);
+    }
+    CHECK(m.stats().staged_bytes > staged_before);
+
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    (void)m.detach_compute();
+    rad_dev_free(ring, RAD_MEM_DEVICE);
+    rad_stream_destroy(compute);
+}
+
+TEST(tower_stager_leaves_oversized_unit_zero_copy) {
+    Fixture f;
+    build_dense_lookup(f, /*layers=*/1, /*per_layer=*/2 * MiB);
+    const rad_weight w_blk = f.weight("v.blk.0.qkv.weight", 2 * MiB, RAD_ACCESS_PER_REQUEST, 5, -1);
+    const rad_op op_blk = (rad_op)f.prog.ops.size();
+    f.op("vit_gemm", {w_blk}, false);
+    const rad_weight w_big = f.weight("v.merger.huge.weight", 6 * MiB, RAD_ACCESS_PER_REQUEST, -1, -1);
+    const rad_op op_big = (rad_op)f.prog.ops.size();
+    f.op("vit_gemm", {w_big}, false);
+
+    Config cfg = make_config("all_vram", 8, 0);
+    cfg.tower_resolved = TablePlacement::Ram;
+    cfg.tower_host_mib = 12;
+    Plan plan;
+    CHECK_OK(run_plan(f.prog, cfg, &plan));
+
+    Mover m;
+    CHECK_OK(m.init(f.prog, plan, MoverConfig{}));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
+
+    void* home_blk = m.residency()->lookup(w_blk)->ptr;
+    void* home_big = m.residency()->lookup(w_big)->ptr;
+    const int64_t ring_bytes = 4 * MiB;
+    char* ring = (char*)rad_dev_alloc(ring_bytes, RAD_MEM_DEVICE);
+    REQUIRE(ring != nullptr);
+
+    TowerStager ts;
+    CHECK_OK(ts.init(f.prog, plan, &m, ring, ring_bytes));
+    REQUIRE(ts.enabled());
+
+    RadBatch enc{};
+    enc.enc = RAD_MM_IMAGE;
+    REQUIRE(ts.begin_pass(&enc));
+    bool resync = false;
+    CHECK_OK(ts.before_op(op_blk, compute, &resync));
+    CHECK(m.residency()->lookup(w_blk)->ptr != home_blk);
+    CHECK_OK(ts.after_op(op_blk, compute));
+
+    CHECK_OK(ts.before_op(op_big, compute, &resync));
+    CHECK(m.residency()->lookup(w_big)->ptr == home_big);
+    CHECK_OK(ts.after_op(op_big, compute));
+
+    CHECK_OK(ts.end_pass(compute));
+    CHECK_OK(rad_stream_sync(compute));
+    CHECK(m.residency()->lookup(w_blk)->ptr == home_blk);
+
+    (void)m.detach_compute();
+    rad_dev_free(ring, RAD_MEM_DEVICE);
+    rad_stream_destroy(compute);
+}
+
+TEST(vram_budget_funds_tower_stage_ring_and_falls_back_when_tight) {
+    /* All-VRAM model with KV headroom: funds the double-buffered tower ring out of cache slack. */
+    {
+        Config cfg = base_config();
+        cfg.placement = "all_vram";
+        cfg.gpu_headroom_mib = 512;
+        VramFacts f{};
+        f.capacity = 32768 * MiB;
+        f.free = 32000 * MiB;
+        f.arena = 512 * MiB;
+        f.statics = 20000 * MiB;
+        f.kv_ceiling = 12000 * MiB;
+        f.kv_one = 1024 * MiB;
+        f.tower_stage = 64 * MiB;
+        f.tower_stage_min = 32 * MiB;
+        VramBudget vb;
+        CHECK_OK(vram_budget_resolve(cfg, {f}, &vb));
+        CHECK_EQ(vb.stage, 64 * MiB);
+        CHECK(vb.report.find("tower staging") != std::string::npos);
+    }
+
+    /* Tight card right at kv_one: must still succeed with stage == 0 (zero-copy fallback). */
+    {
+        Config cfg = base_config();
+        cfg.placement = "all_vram";
+        cfg.gpu_headroom_mib = 512;
+        VramFacts f{};
+        f.capacity = 4096 * MiB;
+        f.free = 4096 * MiB;
+        f.arena = 256 * MiB;
+        f.statics = 2300 * MiB;
+        f.kv_ceiling = 2048 * MiB;
+        f.kv_one = 1024 * MiB;
+        f.tower_stage = 128 * MiB;
+        f.tower_stage_min = 64 * MiB;
+        VramBudget vb;
+        CHECK_OK(vram_budget_resolve(cfg, {f}, &vb));
+        CHECK_EQ(vb.stage, 0ll);
+    }
+
+    /* Expert-tiered model whose prefill ring already exceeds tower_stage: zero extra charge. */
+    {
+        Config cfg = base_config();
+        cfg.placement = "expert_tiered";
+        cfg.gpu_headroom_mib = 512;
+        cfg.host_pool_mib = 16384;
+        VramFacts f{};
+        f.capacity = 16384 * MiB;
+        f.free = 16000 * MiB;
+        f.arena = 512 * MiB;
+        f.statics = 4096 * MiB;
+        f.experts = 20000 * MiB;
+        f.expert_layer_max = 500 * MiB;
+        f.expert_floor = 4096 * MiB;
+        f.kv_ceiling = 4096 * MiB;
+        f.kv_one = 1024 * MiB;
+        f.lends = true;
+        f.tower_stage = 64 * MiB;
+        f.tower_stage_min = 32 * MiB;
+        VramBudget vb;
+        CHECK_OK(vram_budget_resolve(cfg, {f}, &vb));
+        CHECK(vb.stage >= 64 * MiB);
+        CHECK(vb.report.find("prefill staging") != std::string::npos);
+    }
+}
+
+TEST(prefill_and_tower_stagers_share_one_ring_through_stager_chain) {
+    /* PrefillStager stages early trunk layers at the end of chunk 1; an encoder pass then runs
+     * through StagerChain, withdrawing the early trunk layers, staging tower blocks in the same
+     * ring, and restoring home pointers before trunk chunk 2 resumes. */
+    Fixture f;
+    build_moe_layers(f, /*layers=*/4, /*n=*/4, /*gu=*/512 * KiB, /*dn=*/512 * KiB);
+    const rad_op enc_first = (rad_op)f.prog.ops.size();
+    add_tower(f, /*first_layer=*/10, /*blocks=*/2, /*per_block=*/2 * MiB);
+    const rad_op enc_end = (rad_op)f.prog.ops.size();
+
+    Config cfg = make_config("expert_tiered", 9, 32);
+    cfg.tower_resolved = TablePlacement::Ram;
+    cfg.tower_host_mib = 8;
+    Plan plan;
+    CHECK_OK(run_plan(f.prog, cfg, &plan));
+    REQUIRE(plan.dynamic);
+
+    Mover m;
+    CHECK_OK(m.init(f.prog, plan, MoverConfig{}));
+    RadStream compute = nullptr;
+    CHECK_OK(rad_stream_create(&compute, 0));
+    CHECK_OK(m.bind_compute_stream(compute, 0));
+
+    std::vector<void*> home(f.prog.weights.size(), nullptr);
+    for (rad_weight w = 1; (size_t)w < f.prog.weights.size(); ++w)
+        home[w] = m.residency()->lookup(w)->ptr;
+
+    const int64_t ring_bytes = 6 * MiB;
+    char* ring = (char*)rad_dev_alloc(ring_bytes, RAD_MEM_DEVICE);
+    REQUIRE(ring != nullptr);
+
+    PrefillStager ps;
+    CHECK_OK(ps.init(f.prog, plan, &m, ring, nullptr, ring_bytes, /*min_rows=*/16));
+    REQUIRE(ps.enabled());
+    ps.set_ring(ring);
+
+    TowerStager ts;
+    CHECK_OK(ts.init(f.prog, plan, &m, ring, ring_bytes));
+    REQUIRE(ts.enabled());
+
+    StagerChain chain;
+    chain.set(&ps, &ts);
+
+    /* Trunk chunk 1 with next_prefill=true stages early trunk layers into the ring at end_pass. */
+    ps.set_next_prefill(true);
+    {
+        RadBatch b{};
+        b.phase = RAD_PHASE_PREFILL;
+        b.n_tok = 64;
+        REQUIRE(chain.begin_pass(&b));
+        for (rad_op h = 0; h < enc_first; ++h) {
+            bool resync = false;
+            CHECK_OK(chain.before_op(h, compute, &resync));
+            CHECK_OK(chain.after_op(h, compute));
+        }
+        CHECK_OK(chain.end_pass(compute));
+    }
+
+    /* Encoder pass in between: PrefillStager withdraws its early trunk layers; TowerStager uses
+     * the same ring and restores every tower weight at end_pass. */
+    {
+        RadBatch enc{};
+        enc.phase = RAD_PHASE_PREFILL;
+        enc.enc = RAD_MM_IMAGE;
+        enc.enc_n_patch = 512;
+        REQUIRE(chain.begin_pass(&enc));
+        /* Every pooled trunk expert is back at its home address before the encoder uses the ring. */
+        for (size_t u = 0; u < plan.units.size(); ++u) {
+            const MoveUnit& mu = plan.units[u];
+            if (mu.expert >= 0 && mu.tier == Tier::HostPinned)
+                CHECK(m.residency()->lookup(mu.weights.front())->ptr == home[mu.weights.front()]);
+        }
+        for (rad_op h = enc_first; h < enc_end; ++h) {
+            bool resync = false;
+            CHECK_OK(chain.before_op(h, compute, &resync));
+            const rad_weight w = f.prog.ops[(size_t)h].weights.front();
+            CHECK(m.residency()->lookup(w)->ptr != home[w]);
+            CHECK_OK(chain.after_op(h, compute));
+        }
+        CHECK_OK(chain.end_pass(compute));
+        CHECK_OK(rad_stream_sync(compute));
+        for (rad_op h = enc_first; h < enc_end; ++h) {
+            const rad_weight w = f.prog.ops[(size_t)h].weights.front();
+            CHECK(m.residency()->lookup(w)->ptr == home[w]);
+        }
+    }
+
+    /* Trunk chunk 2 runs cleanly over the same ring afterward. */
+    ps.set_next_prefill(false);
+    {
+        RadBatch b{};
+        b.phase = RAD_PHASE_PREFILL;
+        b.n_tok = 64;
+        REQUIRE(chain.begin_pass(&b));
+        for (rad_op h = 0; h < enc_first; ++h) {
+            bool resync = false;
+            CHECK_OK(chain.before_op(h, compute, &resync));
+            CHECK_OK(chain.after_op(h, compute));
+        }
+        CHECK_OK(chain.end_pass(compute));
+        CHECK_OK(rad_stream_sync(compute));
+    }
+
+    CHECK_OK(rad_stream_sync(m.transfer_stream()));
+    (void)m.detach_compute();
+    rad_dev_free(ring, RAD_MEM_DEVICE);
+    rad_stream_destroy(compute);
+}
+
 RAD_TEST_MAIN()

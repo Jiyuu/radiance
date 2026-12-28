@@ -2751,8 +2751,11 @@ int Engine::plan() {
         if (cfg_.embedding_resolved == TablePlacement::Ram)
             for (size_t i = 0; i < facts.size(); ++i) facts[i].statics -= emb_bytes[i];
         if (cfg_.tower_resolved == TablePlacement::Ram)
-            for (size_t i = 0; i < facts.size(); ++i)
+            for (size_t i = 0; i < facts.size(); ++i) {
                 facts[i].statics -= tower_pin_bytes(wfs[i], cfg_.embedding_resolved);
+                facts[i].tower_stage = tower_stage_ring_bytes(wfs[i], cfg_.embedding_resolved);
+                facts[i].tower_stage_min = align_up(wfs[i].tower_unit_max, RAD_ALIGN_UNIT);
+            }
         VramBudget vb;
         RAD_TRY(vram_budget_resolve(cfg_, facts, &vb));
         xflex_claimed_ = vb.experts;
@@ -3517,8 +3520,11 @@ int Engine::start() {
         d.slot        = slot_base_ + r->index;
         d.world_size  = cfg_.tp;
         d.device      = r->device;
-        /* Null for all-in-VRAM: the mover never runs and lookup uses WeightInfo::ptr. */
-        d.residency   = r->plan.strategy == Strategy::AllVram ? nullptr : r->mover.residency();
+        /* Null for all-in-VRAM unless a stager (e.g. TowerStager) publishes staged VRAM addresses. */
+        const bool need_residency =
+            r->plan.strategy != Strategy::AllVram ||
+            (r->program.arena_stage_bytes > 0 && r->program.arena_stage_off >= 0);
+        d.residency   = need_residency ? r->mover.residency() : nullptr;
         d.arch_step   = arch_step_;
         d.arch_pass_key = arch_pass_key_;
         d.profile_ops = cfg_.profile_ops;
@@ -3546,9 +3552,22 @@ int Engine::start() {
          * after the compute stream is bound, since the copy is ordered on a stream. */
         RAD_TRY(r->mover.seed_host_copies());
 
-        /* The prefill stager, where the budget made room. Only a step larger than every smaller
-         * arena level finds the region unlent, so that is the smallest pass it arms for. */
-        if (r->program.arena_stage_bytes > 0 && r->plan.dynamic && !r->arena_levels.empty()) {
+        /* The prefill stager, where the budget made room and routed experts sit off the card.
+         * Only a step larger than every smaller arena level finds the region unlent, so that is
+         * the smallest pass it arms for. */
+        bool has_pooled_experts = false;
+        const int32_t trunk_layers = r->program.drafter.kind != RAD_DRAFT_NONE &&
+                                     r->program.meta.n_layers > 0
+                                         ? (int32_t)r->program.meta.n_layers : INT32_MAX;
+        for (const MoveUnit& mu : r->plan.units) {
+            if (mu.expert >= 0 && mu.layer < trunk_layers && !mu.host_forced &&
+                mu.tier == Tier::HostPinned) {
+                has_pooled_experts = true;
+                break;
+            }
+        }
+        if (r->program.arena_stage_bytes > 0 && has_pooled_experts && r->plan.dynamic &&
+            !r->arena_levels.empty()) {
             /* The smallest pass is one past every level that lends the ring. The span's shared
              * level does not: it keeps its own place for it, right above its buffers and the
              * guard, wherever that is below the region at the top (stager.h). */
@@ -3574,6 +3593,20 @@ int Engine::start() {
                          humanb(r->stager.ring_bytes()).c_str(), (long long)top_level,
                          r->stager.n_layers(), (int)PrefillStager::lead());
             }
+        }
+        /* The tower stager (--vision-tower-placement ram): reuses the arena's staging ring on
+         * encoder passes (when PrefillStager is dormant and the arena is at its full plan) so
+         * ViT weights stream over the link via bulk async DMA instead of per-tile zero-copy. */
+        if (r->program.arena_stage_bytes > 0 && r->program.arena_stage_off >= 0 &&
+            r->ctx.arena_base() != nullptr) {
+            char* const base = (char*)r->ctx.arena_base();
+            RAD_TRY(r->tstager.init(r->program, r->plan, &r->mover,
+                                    base + r->program.arena_stage_off,
+                                    r->program.arena_stage_bytes));
+            if (r->tstager.enabled() && r->index == 0)
+                RAD_INFO("tower staging: a %s ring at the top of the arena; encoder passes stage "
+                         "%zu pinned tower group(s) onto the card via async DMA",
+                         humanb(r->tstager.ring_bytes()).c_str(), r->tstager.n_layers());
         }
         /* The file stager, wherever a routed expert is on the file tier (static or dynamic plan;
          * such a unit has no other address). Routing-aware reads take this
@@ -3603,10 +3636,11 @@ int Engine::start() {
             if (r->stager.enabled())  active[n_active++] = &r->stager;
             if (r->fstager.enabled()) active[n_active++] = &r->fstager;
             if (r->lstager.enabled()) active[n_active++] = &r->lstager;
+            if (r->tstager.enabled()) active[n_active++] = &r->tstager;
             if (n_active == 1) {
                 r->ctx.set_stager(active[0]);
             } else if (n_active > 1) {
-                r->stagers.set(active[0], active[1], active[2]);
+                r->stagers.set(active[0], active[1], active[2], active[3]);
                 r->ctx.set_stager(&r->stagers);
             }
         }

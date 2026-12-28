@@ -404,6 +404,11 @@ struct WeightFootprint {
     /* The part of `tower` that is also `embedding`: a tower's model-level table read once a
      * request and only by embed_lookup (Gemma 4's patch-position tables). See tower_pin_bytes. */
     int64_t tower_lookup = 0;
+    /* Largest tower block (layer >= 0) and largest single tower unit (any layer), excluding
+     * lookup tables pinned by --embedding-placement ram: sizes the VRAM ring TowerStager copies
+     * into under --vision-tower-placement ram. */
+    int64_t tower_layer_max = 0;
+    int64_t tower_unit_max  = 0;
     /* A device kernel reads the n-gram table, so it can be on the card or read over the link from
      * pinned host memory; without one only the host gather reads it, from RAM or the container. */
     bool    ngram_device = false;
@@ -425,6 +430,18 @@ void weight_footprint(const Program& prog, WeightFootprint* out, TablePlacement 
  * comes up short by those tables. */
 inline int64_t tower_pin_bytes(const WeightFootprint& wf, TablePlacement embedding) {
     return embedding == TablePlacement::Ram ? wf.tower - wf.tower_lookup : wf.tower;
+}
+
+/* Double-buffered VRAM staging ring for --vision-tower-placement ram: two of the largest tower
+ * block for async DMA overlap across ViT blocks, at least one of the largest single tower unit
+ * (e.g. a patch merger linear), capped at the tower's own pinned bytes. */
+inline int64_t tower_stage_ring_bytes(const WeightFootprint& wf, TablePlacement embedding) {
+    const int64_t total = tower_pin_bytes(wf, embedding);
+    if (total <= 0) return 0;
+    const int64_t want = wf.tower_layer_max > 0
+                             ? std::max(2 * wf.tower_layer_max, wf.tower_unit_max)
+                             : std::min(total, 2 * wf.tower_unit_max);
+    return align_up(std::min(want, total), RAD_ALIGN_UNIT);
 }
 
 /* Pinned staging the file tier takes out of --host-pool-mib before any unit is placed:

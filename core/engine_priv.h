@@ -83,6 +83,7 @@ struct Engine::Rank {
      * every pass. With both stagers in use, the chain hands each the passes it armed for. */
     FileStager  fstager;
     LayerStager lstager;
+    TowerStager tstager;
     StagerChain stagers;
     Ctx       ctx;
     Sampler   sampler;          /* one per rank: each samples its own vocab shard (spec §9) */

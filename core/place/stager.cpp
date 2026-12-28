@@ -130,6 +130,10 @@ int PrefillStager::init(const Program& prog, const Plan& plan, Mover* mover, cha
  * are, and withdrawn if not. */
 bool PrefillStager::begin_pass(const RadBatch* b) {
     if (!b || b->draft_pass != 0) return false;
+    if (b->enc != 0) {
+        withdraw_early();
+        return false;
+    }
     armed_ = want_ != nullptr && enabled() && b->n_tok >= min_rows_;
     if (!armed_) {
         withdraw_early();
@@ -873,6 +877,330 @@ int LayerStager::end_pass(RadStream s) {
             const int r = release_slot(b, s, nullptr);
             if (r < 0 && rc >= 0) rc = r;
         }
+    cur_ = -1;
+    return rc;
+}
+
+/* ================================================================== the tower stager */
+TowerStager::~TowerStager() {
+    for (Place& p : place_) {
+        if (p.done) rad_event_destroy(p.done);
+        if (p.free) rad_event_destroy(p.free);
+    }
+    if (wb_) rad_event_destroy(wb_);
+}
+
+int TowerStager::init(const Program& prog, const Plan& plan, Mover* mover, char* region,
+                      int64_t bytes) {
+    layers_.clear();
+    span_of_.clear();
+    last_of_.clear();
+    if (!mover || !region || bytes <= 0) return RAD_OK;
+
+    const int64_t aligned_ring = bytes / RAD_ALIGN_UNIT * RAD_ALIGN_UNIT;
+    if (aligned_ring < RAD_ALIGN_UNIT) return RAD_OK;
+
+    /* Group pinned encoder-tower units: per-block units (layer >= 0) by their layer, and
+     * single-op model-level units (stem, merger, deepstack) by their op. Multi-op model-level
+     * weights (if any) stay zero-copy. */
+    std::map<int64_t, Layer> by_key;
+    for (size_t u = 0; u < plan.units.size(); ++u) {
+        const MoveUnit& mu = plan.units[u];
+        if (!mu.host_forced || mu.access != RAD_ACCESS_PER_REQUEST ||
+            mu.tier != Tier::HostPinned || mu.expert >= 0 ||
+            mu.first_use_op < 0 || mu.last_use_op < mu.first_use_op)
+            continue;
+        int64_t key = 0;
+        if (mu.layer >= 0) {
+            key = mu.layer;
+        } else if (mu.first_use_op == mu.last_use_op) {
+            key = -(int64_t)mu.first_use_op - 1;
+        } else {
+            continue;
+        }
+        Layer& L = by_key[key];
+        L.layer = mu.layer;
+        L.units.push_back((int32_t)u);
+        L.first_op = L.first_op < 0 ? mu.first_use_op : std::min(L.first_op, mu.first_use_op);
+        L.last_op = std::max(L.last_op, mu.last_use_op);
+    }
+    if (by_key.empty()) return RAD_OK;
+
+    std::vector<Layer> sorted;
+    sorted.reserve(by_key.size());
+    for (auto& kv : by_key) sorted.push_back(std::move(kv.second));
+    std::sort(sorted.begin(), sorted.end(),
+              [](const Layer& a, const Layer& b) { return a.first_op < b.first_op; });
+
+    /* Drop any group whose op span overlaps an earlier one rather than refusing bring-up: every
+     * unit has a valid zero-copy home address to fall back on. */
+    bool any_fits = false;
+    for (Layer& L : sorted) {
+        if (!layers_.empty() && L.first_op <= layers_.back().last_op) {
+            RAD_DEBUG("tower stager: skipping overlapping tower group (%d..%d overlaps %d..%d); "
+                      "leaving it zero-copy", L.first_op, L.last_op,
+                      layers_.back().first_op, layers_.back().last_op);
+            continue;
+        }
+        for (int32_t u : L.units)
+            if (align_up(plan.units[(size_t)u].bytes, RAD_ALIGN_UNIT) <= aligned_ring)
+                any_fits = true;
+        layers_.push_back(std::move(L));
+    }
+    if (layers_.empty() || !any_fits) {
+        layers_.clear();
+        return RAD_OK;
+    }
+
+    span_of_.assign(prog.ops.size(), -1);
+    last_of_.assign(prog.ops.size(), -1);
+    for (size_t i = 0; i < layers_.size(); ++i) {
+        const Layer& L = layers_[i];
+        if ((size_t)L.last_op < last_of_.size()) last_of_[(size_t)L.last_op] = (int32_t)i;
+        for (int32_t op = std::max<int32_t>(L.first_op, 0);
+             op <= L.last_op && (size_t)op < span_of_.size(); ++op)
+            span_of_[(size_t)op] = (int32_t)i;
+    }
+
+    mover_ = mover;
+    region_ = region;
+    ring_ = aligned_ring;
+    head_ = 0;
+    ring_order_.clear();
+    spare_.clear();
+    after_.clear();
+    for (int i = kPlaces - 1; i >= 0; --i) {
+        Place& p = place_[i];
+        if ((!p.done && rad_event_create_local(&p.done) < 0) ||
+            (!p.free && rad_event_create_local(&p.free) < 0)) {
+            layers_.clear();
+            return RAD_E_DEVICE;
+        }
+        spare_.push_back(i);
+    }
+    /* System-scope release: flushes dirty L2 lines in the ring before the pass's first DMA. */
+    if (!wb_ && rad_event_create_as(&wb_, 0) < 0) {
+        layers_.clear();
+        return RAD_E_DEVICE;
+    }
+    /* Warm up the DMA queue at bring-up, as PrefillStager::init does. */
+    return rad_memcpy_list_async(nullptr, 0, 0, mover_->transfer_stream());
+}
+
+bool TowerStager::begin_pass(const RadBatch* b) {
+    armed_ = enabled() && b != nullptr && b->enc != 0;
+    if (!armed_) return false;
+    first_op_ = true;
+    cur_ = -1;
+    next_ = 0;
+    head_ = 0;
+    ring_order_.clear();
+    spare_.clear();
+    for (int i = kPlaces - 1; i >= 0; --i) {
+        Place& p = place_[i];
+        p.li = -1;
+        p.beg = p.end = 0;
+        p.free_rec = p.read = p.retired = false;
+        p.staged.clear();
+        spare_.push_back(i);
+    }
+    after_.clear();
+    return true;
+}
+
+int32_t TowerStager::find_live(int32_t li) const {
+    for (int32_t i : ring_order_)
+        if (!place_[i].retired && place_[i].li == li) return i;
+    return -1;
+}
+
+void TowerStager::retire(Place& p) {
+    mover_->unstage_units(p.staged);
+    p.staged.clear();
+    p.retired = true;
+}
+
+int TowerStager::recycle_front() {
+    const int32_t i = ring_order_.front();
+    Place& p = place_[i];
+    if (p.free_rec && std::find(after_.begin(), after_.end(), p.free) == after_.end())
+        after_.push_back(p.free);
+    p.li = -1;
+    p.free_rec = p.read = p.retired = false;
+    ring_order_.pop_front();
+    spare_.push_back(i);
+    return RAD_OK;
+}
+
+int TowerStager::take(int64_t want, bool partial, int32_t* out) {
+    *out = -1;
+    int64_t limit = head_ + ring_;
+    for (int32_t i : ring_order_)
+        if (!place_[i].retired) { limit = place_[i].beg + ring_; break; }
+    const int64_t len = std::min(want, limit - head_);
+    if (len < want && !partial) return RAD_OK;
+    if (len < RAD_ALIGN_UNIT) return RAD_OK;
+    const int64_t end = head_ + len;
+    while (!ring_order_.empty() && place_[ring_order_.front()].beg + ring_ < end)
+        RAD_TRY(recycle_front());
+    while (spare_.empty() && !ring_order_.empty() && place_[ring_order_.front()].retired)
+        RAD_TRY(recycle_front());
+    if (spare_.empty()) return RAD_OK;
+    const int32_t i = spare_.back();
+    spare_.pop_back();
+    Place& p = place_[i];
+    p.beg = head_;
+    p.end = end;
+    *out = i;
+    return RAD_OK;
+}
+
+int TowerStager::stage_layer(int32_t li, bool now, int* got) {
+    *got = kLater;
+    const Layer& L = layers_[(size_t)li];
+    int64_t largest = 0;
+    const int64_t need = mover_->stage_need(L.units, &largest);
+    if (need <= 0 || largest > ring_) { *got = kNone; return RAD_OK; }
+    if (!now && need > ring_ / 2) return RAD_OK;
+
+    /* If wrapping would fragment a large unit (e.g. a patch merger wider than half the ring)
+     * and nothing is currently live in the ring, reclaim all retired places and reset to offset
+     * 0 so the full contiguous ring is available behind their free events. */
+    if (head_ % ring_ + need > ring_) {
+        bool any_live = false;
+        for (int32_t i : ring_order_)
+            if (!place_[i].retired) { any_live = true; break; }
+        if (!any_live) {
+            while (!ring_order_.empty()) RAD_TRY(recycle_front());
+            head_ = 0;
+        }
+    }
+
+    const int64_t off0 = head_ % ring_;
+    const int64_t tail = ring_ - off0;
+    const int64_t want = off0 + need > ring_ ? need + std::min(tail, largest) : need;
+    int32_t i = -1;
+    RAD_TRY(take(want, now, &i));
+    if (i < 0) return RAD_OK;
+    Place& p = place_[i];
+    p.li = li;
+    const int64_t off = p.beg % ring_, len = p.end - p.beg;
+    Mover::StageSpan sp[2] = { { region_ + off, std::min(len, ring_ - off) },
+                               { region_, len - std::min(len, ring_ - off) } };
+    RAD_TRY(mover_->stage_units(L.units, sp, sp[1].cap > 0 ? 2 : 1, &after_, p.done, &p.staged));
+    if (p.staged.empty()) {
+        p.li = -1;
+        spare_.push_back(i);
+        *got = kLater;
+        return RAD_OK;
+    }
+    after_.clear();
+    head_ = p.end;
+    ring_order_.push_back(i);
+    *got = kStaged;
+    return RAD_OK;
+}
+
+int TowerStager::stage_ahead(int32_t cur, bool first_now, bool* resync) {
+    while ((size_t)next_ < layers_.size() && next_ <= cur + kLookahead) {
+        if (find_live(next_) >= 0) { ++next_; continue; }
+        int got = kLater;
+        RAD_TRY(stage_layer(next_, first_now && next_ == cur + 1, &got));
+        if (got == kLater) break;
+        if (got == kStaged && resync) *resync = true;
+        ++next_;
+    }
+    return RAD_OK;
+}
+
+int TowerStager::before_op(rad_op h, RadStream s, bool* resync) {
+    *resync = false;
+    if (first_op_) {
+        first_op_ = false;
+        RAD_TRY(rad_event_record(wb_, s));
+        if (std::find(after_.begin(), after_.end(), wb_) == after_.end()) after_.push_back(wb_);
+        const auto it = std::lower_bound(
+            layers_.begin(), layers_.end(), (int32_t)h,
+            [](const Layer& L, int32_t op) { return L.first_op < op; });
+        if (it != layers_.end()) {
+            next_ = (int32_t)(it - layers_.begin());
+            RAD_TRY(stage_ahead(next_ - 1, /*first_now=*/true, resync));
+        }
+    }
+
+    if ((size_t)h >= span_of_.size()) return RAD_OK;
+    const int32_t li = span_of_[(size_t)h];
+    if (li < 0 || li == cur_) return RAD_OK;
+
+    if (cur_ >= 0) {
+        for (int32_t i : ring_order_) {
+            Place& p = place_[i];
+            if (p.retired || p.li != cur_) continue;
+            if (!p.read) {
+                RAD_TRY(rad_event_record(p.free, s));
+                p.free_rec = true;
+                p.read = true;
+            }
+            retire(p);
+            *resync = true;
+        }
+    }
+    cur_ = li;
+
+    int32_t pi = find_live(li);
+    if (pi < 0) {
+        int got = kLater;
+        RAD_TRY(stage_layer(li, /*now=*/true, &got));
+        if (got == kLater) {
+            /* Evict unread lookahead places so the current layer gets the full ring. */
+            for (int32_t i : ring_order_) {
+                Place& p = place_[i];
+                if (!p.retired && p.li != li) { retire(p); *resync = true; }
+            }
+            RAD_TRY(stage_layer(li, /*now=*/true, &got));
+        }
+        if (got == kStaged) *resync = true;
+        pi = find_live(li);
+    }
+    if (pi >= 0) RAD_TRY(rad_event_wait(s, place_[pi].done));
+
+    next_ = li + 1;
+    RAD_TRY(stage_ahead(li, /*first_now=*/false, resync));
+    return RAD_OK;
+}
+
+int TowerStager::after_op(rad_op h, RadStream s) {
+    if ((size_t)h >= last_of_.size()) return RAD_OK;
+    const int32_t li = last_of_[(size_t)h];
+    if (li < 0) return RAD_OK;
+    const int32_t pi = find_live(li);
+    if (pi < 0) return RAD_OK;
+    Place& p = place_[pi];
+    RAD_TRY(rad_event_record(p.free, s));
+    p.free_rec = true;
+    p.read = true;
+    return RAD_OK;
+}
+
+int TowerStager::end_pass(RadStream s) {
+    if (!armed_) return RAD_OK;
+    armed_ = false;
+    int rc = RAD_OK;
+    for (int32_t i : ring_order_) {
+        Place& p = place_[i];
+        if (p.retired) continue;
+        if (!p.read) {
+            const int r = rad_event_record(p.free, s);
+            if (r < 0 && rc >= 0) rc = r;
+            p.free_rec = r >= 0 || p.free_rec;
+            p.read = true;
+        }
+        retire(p);
+    }
+    /* Order the compute stream behind any in-flight lookahead DMA so no copy into the shared
+     * arena ring can outlive the encoder pass. */
+    const int wr = mover_->wait_stage(s);
+    if (wr < 0 && rc >= 0) rc = wr;
     cur_ = -1;
     return rc;
 }
