@@ -141,9 +141,18 @@ int Engine::run_encodes() {
     const int64_t max_segs = max_r + 1;
     const int64_t n_embd = enc.n_embd;
     const bool one_grid = enc.one_grid != 0;
-    /* While other sequences are running, cap each pass to one non-separator segment so decode
-     * lanes step between segments instead of waiting behind a full max_patches batch. */
-    const bool one_seg = sched_.has_running();
+    /* While other sequences are running, cap each pass so decode lanes step between encoder
+     * passes instead of waiting behind a full max_patches batch. When the vision tower is pinned
+     * in host RAM (--vision-tower-placement ram), each pass pays a fixed PCIe/USB4 transfer of
+     * the whole tower (staged by TowerStager or zero-copy): capping to one 2-frame segment turns
+     * a 384-frame video into 192 transfers (~160 ms each for ~240 patches). Batching up to 8192
+     * patches hides the DMA behind compute at essentially the same per-pass latency. */
+    static constexpr int64_t kRamTowerBusyMaxPatches = 8192;
+    const bool busy = sched_.has_running();
+    const bool ram_vision = !audio && cfg_.tower_resolved == TablePlacement::Ram;
+    const bool one_seg = busy && !ram_vision;
+    const int64_t busy_patch_cap = (busy && ram_vision)
+        ? std::min<int64_t>(max_p, kRamTowerBusyMaxPatches) : 0;
 
     auto fail_item = [&](mm::Item& it, const char* why) {
         it.cancelled.store(true, std::memory_order_release);
@@ -222,6 +231,8 @@ int Engine::run_encodes() {
             const int64_t seg_r = it.row_at(seg + 1) - it.row_at(seg);
             if (one_grid && !sep && np > 0 && seg_grid != 0 && g != seg_grid) break;
             if (one_seg && !sep && non_sep_segs > 0) break;
+            if (busy_patch_cap > 0 && !sep && non_sep_segs > 0 &&
+                np + seg_p > busy_patch_cap) break;
             if (np + seg_p > max_p || nr + seg_r > max_r || n_segs + 1 > max_segs) break;
             np += seg_p;
             nr += seg_r;
