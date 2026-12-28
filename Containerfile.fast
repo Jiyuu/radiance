@@ -32,7 +32,7 @@ COPY . .
 RUN cmake -S . -B /build -G Ninja \
       -DCMAKE_INSTALL_PREFIX=/opt/radiance \
       -DRAD_WITH_HIP=ON -DRAD_WITH_FFMPEG=ON \
-      -DRAD_GPU_TARGETS=gfx1201 \
+      -DRAD_GPU_TARGETS="gfx1201;gfx11-generic" \
       -DCMAKE_HIP_COMPILER=/opt/rocm/lib/llvm/bin/clang++ \
       -DCMAKE_HIP_COMPILER_ROCM_ROOT=/opt/rocm \
       -DCMAKE_HIP_FLAGS=--rocm-path=/opt/rocm \
