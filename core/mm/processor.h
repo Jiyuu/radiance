@@ -452,8 +452,17 @@ struct Item {
     /* Set when the owning request closes/cancels so in-flight or queued encoder passes drop it
      * instead of burning GPU passes and head-of-line blocking live requests. */
     std::atomic<bool> cancelled{false};
-    /* Segments already encoded across prior passes of Engine::run_encodes. Engine thread only. */
+    /* Segments already encoded across prior passes of Engine::run_encodes. Engine thread only
+     * while queued; initialized by the scheduler before queuing when a prefix hit covers leading
+     * segments. */
     int32_t seg_done = 0;
+    /* Leading segments [0, seg_skip) skipped because a prefix-cache hit covered their tokens.
+     * While seg_skip > 0, `pixels` stays allocated so an admission hit-cut or preemption
+     * recompute can backfill [0, seg_skip) via seg_end. */
+    int32_t seg_skip = 0;
+    /* Upper segment bound for Engine::run_encodes (0 means n_seg). Set to old seg_skip when
+     * backfilling skipped leading segments after a prefix-hit cut. */
+    int32_t seg_end  = 0;
 
     /* The (row, col, rows, cols) of each patch in its segment, for the encoder: component-major,
      * four planes of `count` entries, patches [first, first + count). */

@@ -2551,7 +2551,8 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
         for (const mm::Placed& p : r.media->items) {
             const mm::Item& it = *p.item;
             if (!it.encoded ||
-                (it.prefix_covered && !media_item_covered(r, it, r.n_computed))) {
+                (it.prefix_covered && !media_item_covered(r, it, r.n_computed)) ||
+                (it.seg_skip > 0 && media_covered_segs(r, it, r.n_computed) < it.seg_skip)) {
                 need_encoder = true;
                 break;
             }
@@ -2566,6 +2567,19 @@ int Scheduler::admit_one(SchedReq& s, int64_t budget, int64_t reserve,
                 if (it.prefix_covered) {
                     it.encoded = false;
                     it.prefix_covered = false;
+                    it.seg_done = 0;
+                    it.seg_skip = 0;
+                    it.seg_end = 0;
+                    it.queued = true;
+                    enc_want_.push_back(p.item);
+                } else if (it.seg_skip > 0) {
+                    /* Tail segments [seg_skip, n_seg) are already encoded in it.embd; only
+                     * backfill the skipped leading segments [0, seg_skip) and clear seg_skip so
+                     * Engine::run_encodes frees pixels once complete. */
+                    it.encoded = false;
+                    it.seg_done = 0;
+                    it.seg_end = it.seg_skip;
+                    it.seg_skip = 0;
                     it.queued = true;
                     enc_want_.push_back(p.item);
                 }
@@ -3793,6 +3807,26 @@ bool Scheduler::media_item_covered(const Request& r, const mm::Item& it, int64_t
     return found && any_positive;
 }
 
+int32_t Scheduler::media_covered_segs(const Request& r, const mm::Item& it, int64_t reuse) const {
+    if (!r.media || reuse <= 0 || it.n_seg <= 1 ||
+        !it.types.empty() || !it.row_tokens.empty() || it.kind == mm::Kind::Audio)
+        return 0;
+    bool found = false;
+    int64_t first_uncovered_row = it.n_rows();
+    for (const mm::RopeLayout::Run& run : r.media->rope.runs) {
+        if (run.item < 0 || (size_t)run.item >= r.media->items.size()) continue;
+        if (r.media->items[(size_t)run.item].item.get() != &it) continue;
+        found = true;
+        if ((int64_t)run.tok < 0 || (int64_t)run.tok + (int64_t)run.n > reuse)
+            first_uncovered_row = std::min<int64_t>(first_uncovered_row, (int64_t)run.row0);
+    }
+    if (!found || first_uncovered_row <= 0) return 0;
+    int32_t k = 0;
+    while (k < it.n_seg && it.row_at(k + 1) <= first_uncovered_row) ++k;
+    while (k > 0 && it.seg_is_sep(k)) --k;
+    return k;
+}
+
 bool Scheduler::media_ready(SchedReq& s) {
     Request& r = *s.req;
     bool ready = true;
@@ -3809,6 +3843,16 @@ bool Scheduler::media_ready(SchedReq& s) {
                 it.encoded = true;
                 it.prefix_covered = true;
                 continue;
+            }
+            if (reuse > 0 && !it.queued && it.seg_done == 0 && it.seg_skip == 0) {
+                const int32_t skip = media_covered_segs(r, it, reuse);
+                if (skip > 0 && skip < it.n_seg) {
+                    it.seg_skip = skip;
+                    it.seg_done = skip;
+                    it.seg_end = it.n_seg;
+                    RAD_DEBUG("encoder: prefix hit (%lld tok) skips %d/%d segment(s) of media item",
+                              (long long)reuse, skip, it.n_seg);
+                }
             }
         }
         ready = false;

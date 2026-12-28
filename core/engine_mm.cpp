@@ -174,7 +174,7 @@ int Engine::run_encodes() {
         mm::Item& it = *ip;
         if (it.cancelled.load(std::memory_order_acquire) ||
             it.encoded || it.kind != pass_kind) continue;
-        if (it.seg_done == 0 && it.embd.empty()) {
+        if (it.embd.empty()) {
             if (it.n_rows() < 0 || enc.n_embd <= 0 || enc.n_aux < 0 ||
                 enc.n_aux > RAD_ENCODER_MAX_AUX ||
                 it.n_rows() > INT64_MAX / enc.n_embd / (int64_t)sizeof(uint16_t) / (1 + enc.n_aux)) {
@@ -197,16 +197,19 @@ int Engine::run_encodes() {
             }
             if (dump_dir && *dump_dir) dump(it, ".pix.bf16", it.pixels.data(), it.pixels.size());
         }
-        if (it.seg_done >= it.n_seg) {
+        const int32_t target_seg = it.seg_end > 0 ? std::min(it.seg_end, it.n_seg) : it.n_seg;
+        if (it.seg_done >= target_seg) {
             it.encoded = true;
-            it.pixels.clear();
-            it.pixels.shrink_to_fit();
+            if (it.seg_skip == 0) {
+                it.pixels.clear();
+                it.pixels.shrink_to_fit();
+            }
             ++n_items;
             continue;
         }
         const int32_t first = it.seg_done;
         bool bad_item = false;
-        for (int32_t q = first; q < it.n_seg; ++q) {
+        for (int32_t q = first; q < target_seg; ++q) {
             const int64_t sp = it.patch_at(q + 1) - it.patch_at(q);
             const int64_t sr = it.row_at(q + 1) - it.row_at(q);
             if (sp < 0 || sp > max_p || sr < 0 || sr > max_r) {
@@ -220,7 +223,7 @@ int Engine::run_encodes() {
         }
         if (bad_item) continue;
         int32_t seg = first;
-        for (; seg < it.n_seg; ++seg) {
+        for (; seg < target_seg; ++seg) {
             const int32_t g = it.seg_h(seg);
             /* The one-output-row view separator (core/mm marks it explicitly) belongs to
              * the pass of the view before it, so it neither breaks at a "grid change" nor
@@ -474,11 +477,14 @@ int Engine::run_encodes() {
                     }
                 }
             }
+            const int32_t target_seg = it.seg_end > 0 ? std::min(it.seg_end, it.n_seg) : it.n_seg;
             it.seg_done = p.seg0 + p.n_seg;
-            if (it.seg_done >= it.n_seg && !it.encoded) {
+            if (it.seg_done >= target_seg && !it.encoded) {
                 it.encoded = true;
-                it.pixels.clear();
-                it.pixels.shrink_to_fit();
+                if (it.seg_skip == 0) {
+                    it.pixels.clear();
+                    it.pixels.shrink_to_fit();
+                }
                 ++n_items;
                 if (dump_dir && *dump_dir) dump(it, ".bf16", it.embd.data(), it.embd.size());
             }

@@ -973,6 +973,9 @@ private:
     int64_t media_prefix_reuse(const Request& r) const;
     /* True when every media run of `it` ends at or before `reuse`. */
     bool    media_item_covered(const Request& r, const mm::Item& it, int64_t reuse) const;
+    /* Number of leading segments [0, k) of a multi-segment non-audio item whose rows are all
+     * covered by a prefix-cache hit of `reuse` tokens. 0 when ineligible or none are covered. */
+    int32_t media_covered_segs(const Request& r, const mm::Item& it, int64_t reuse) const;
     /* Are all of this request's items encoded? A prefix hit may mark the rows it covers as
      * encoded without running the tower; the rest are queued, one Item::queued at a time. */
     bool media_ready(SchedReq& s);

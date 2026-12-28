@@ -12758,6 +12758,100 @@ TEST(prefix_cache_skips_covered_media_and_encodes_uncovered_items) {
     CHECK_OK(f.sch.cancel(r2));
 }
 
+TEST(prefix_cache_skips_covered_video_segments_and_backfills_on_hit_cut) {
+    /* Pure paged model with prefix cache seeded at 64 tokens. */
+    Fixture f(4096, 64, 512, 4096, /*windowed=*/false, /*linear=*/false);
+    f.cfg.prefix_cache = true;
+    CHECK_OK(f.start());
+    f.pc.seed(64);
+
+    auto make_video_req = [&](int n_prompt, int n_seg, int seg_rows, int first_tok,
+                              std::shared_ptr<mm::Item>* out_item) {
+        auto r = f.request(n_prompt, 8);
+        auto it = std::make_shared<mm::Item>();
+        it->kind = mm::Kind::Video;
+        it->n_seg = n_seg;
+        it->seg_rows = seg_rows;
+        it->grid_t = n_seg;
+        it->grid_h = 4;
+        it->grid_w = 4;
+        r->media = std::make_shared<mm::PromptMedia>();
+        r->media->items.push_back(mm::Placed{ it, first_tok });
+        int tok = first_tok;
+        for (int s = 0; s < n_seg; ++s) {
+            mm::RopeLayout::Run run{};
+            run.tok = tok;
+            run.n = seg_rows;
+            run.item = 0;
+            run.row0 = s * seg_rows;
+            r->media->rope.runs.push_back(run);
+            tok += seg_rows + 2; /* simulate timestamp tokens between video segments */
+        }
+        *out_item = it;
+        return f.add(std::move(r));
+    };
+
+    /* Case 1: 6 segments of 16 rows starting at tok 4:
+     *   seg 0: [4, 20), seg 1: [22, 38), seg 2: [40, 56) -> ALL <= 64 (covered!)
+     *   seg 3: [58, 74) extends past 64 -> must encode only [3, 6). */
+    std::shared_ptr<mm::Item> vid;
+    const uint64_t r1 = make_video_req(128, 6, 16, 4, &vid);
+    REQUIRE(r1 != 0);
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.encodes_pending());
+    CHECK(!vid->encoded);
+    CHECK(!vid->prefix_covered);
+    CHECK_EQ(vid->seg_skip, 3);
+    CHECK_EQ(vid->seg_done, 3);
+    CHECK_EQ(vid->seg_end, 6);
+
+    /* Simulate engine encoding tail [3, 6): admits immediately with prefix hit at 64. */
+    std::vector<std::shared_ptr<mm::Item>> encs;
+    f.sch.take_encodes(&encs);
+    REQUIRE_EQ(encs.size(), (size_t)1);
+    vid->seg_done = 6;
+    vid->encoded = true;
+    f.sch.encodes_done(1, 48);
+    const RadBatch* b1 = f.sch.step();
+    REQUIRE(b1 != nullptr);
+    CHECK(!f.sch.encodes_pending());
+    f.commit_plain(1);
+    CHECK_OK(f.sch.cancel(r1));
+
+    /* Case 2: Hit shrinks between media_ready() (64) and admit_one() (evicted to 32):
+     *   admit_one() must detect covered_segs(32)=1 < seg_skip(3), undo hit, and re-queue
+     *   ONLY the missing leading segments [0, 3) (seg_done=0, seg_end=3, seg_skip=0). */
+    std::shared_ptr<mm::Item> vid2;
+    const uint64_t r2 = make_video_req(128, 6, 16, 4, &vid2);
+    REQUIRE(r2 != 0);
+    CHECK(f.sch.step() == nullptr);
+    CHECK_EQ(vid2->seg_skip, 3);
+    f.sch.take_encodes(&encs);
+    vid2->seg_done = 6;
+    vid2->encoded = true;
+    f.sch.encodes_done(1, 48);
+
+    /* Shrink prefix cache hit from 64 -> 32 before admission. */
+    f.pc.seed(32);
+    CHECK(f.sch.step() == nullptr);
+    CHECK(f.sch.encodes_pending());
+    CHECK(!vid2->encoded);
+    CHECK_EQ(vid2->seg_done, 0);
+    CHECK_EQ(vid2->seg_end, 3);
+    CHECK_EQ(vid2->seg_skip, 0);
+
+    /* Complete backfill of [0, 3): request now admits cleanly. */
+    f.sch.take_encodes(&encs);
+    REQUIRE_EQ(encs.size(), (size_t)1);
+    vid2->seg_done = 3;
+    vid2->encoded = true;
+    f.sch.encodes_done(1, 48);
+    const RadBatch* b2 = f.sch.step();
+    REQUIRE(b2 != nullptr);
+    f.commit_plain(1);
+    CHECK_OK(f.sch.cancel(r2));
+}
+
 TEST(fail_media_item_fails_owning_request_and_cancels_siblings) {
     Fixture f;
     f.cfg.max_seqs = 4;
